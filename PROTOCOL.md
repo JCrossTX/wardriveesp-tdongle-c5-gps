@@ -63,6 +63,9 @@ Channel bit i set = that channel is in the board's plan, in this order: 2.4 GHz 
 at once. "Lost" (and "no link since boot", after a reboot or an update) means the holder will probably be back: other
 phones leave it to that holder for 60 s.
 
+A Bluetooth link on which nothing subscribes and nothing is written for 60 s is dropped by the board (reason 0x13). A
+link that ends unused, that way or by itself, counts as "released", unless a holder was lost less than 60 s before it.
+
 ## Frames
 
 12-byte header, then payload. Little-endian.

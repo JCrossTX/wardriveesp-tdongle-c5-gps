@@ -85,19 +85,29 @@ as a location: no mock location provider, no NMEA serial port, nothing another a
 
 **When the app uses it:** Android's own location comes first. Wardrive Go 3.2.95 takes the dongle's position only when
 Android hasn't given it one for 30 s, or none since the app was started, and goes back to Android's as soon as there is
-one. The firmware can't change that. To make the dongle the only source, turn off Android's Location switch and restart
-the app; leave the app its location permission, as it doesn't start scanning by itself without it. Other apps have no
-location while the switch is off.
+one. The firmware can't change that. To make the dongle the only source, link it once first, then turn off Android's
+Location switch and restart the app; leave the app its location permission, as it doesn't start scanning by itself
+without it. Other apps have no location while the switch is off.
+
+**Location has to be on for the first Bluetooth link.** Android gives this app no Bluetooth search results while the
+switch is off, so a dongle it has never linked to over Bluetooth on that device isn't found. A USB link doesn't count.
+After one Bluetooth link the app remembers the dongle and links to it directly, with the switch on or off.
 
 **Raspberry Pi with Tesla Android:**
 
-- Do the same there: Android Settings > Location > off, then force-stop Wardrive Go and open it again. Turning off only
-  Tesla Android's own GPS setting isn't enough once it has been used. Its location driver (public source) goes on
-  reporting the last stored car position every second, and Android marks each one as new.
-- Plugged into the Pi, the dongle runs over USB only, position included. Bluetooth is off until it is unplugged, by
-  design ([PROTOCOL.md](PROTOCOL.md) "USB holds the board"). For Bluetooth, power the dongle from something else.
-- Bluetooth needs no pairing, and one made in Android's Bluetooth settings isn't used: the app links by itself.
-- This comes from reading the app's and Tesla Android's code. It hasn't been tried on a Pi yet.
+1. Power the dongle from something other than the Pi. Plugged into the Pi it runs over USB only, position included, and
+   its Bluetooth is off until it is unplugged ([PROTOCOL.md](PROTOCOL.md) "USB holds the board"). Close Wardrive Go on
+   any phone that links to it: the dongle takes one device at a time.
+2. On the Pi: Location on, and both Location and Nearby devices allowed for Wardrive Go. Open the app and let it link.
+   It needs no pairing in Android's Bluetooth settings, and one made there does no harm.
+3. Which position the app then uses depends on Tesla Android. Its location driver (public source) reports the last
+   stored car position every second, also after its own GPS setting is turned off, and Android marks each one as new.
+   With that, the app uses the car's position and the dongle's only waits behind it. If Tesla Android's GPS was never
+   used, nothing is stored, and the app uses the dongle's with Location left on.
+4. To run on the dongle's GPS where a car position is stored: after the first Bluetooth link, turn Location off, then
+   force-stop Wardrive Go and open it again. Turn it back on to go back to the car's position.
+
+This comes from reading the app's, Android's and Tesla Android's code. It hasn't been tried on a Pi yet.
 
 - Every sentence's checksum is checked, and only positions computed from satellites count. Estimated (dead reckoning),
   hand-entered and simulated ones (GGA quality 6, 7, 8; RMC mode E, M, S, N) are never sent.
@@ -132,6 +142,9 @@ an emulator, not yet with a real module on a real dongle.
   the firmware itself, in a USB session and on a Bluetooth link kept full by the Wi-Fi scan's lines. 20 of 20 positions
   arrived on each, at most 0.35 s after the module said them (0.65 s with a DL18Z6A's sentences, whose RMC comes last); on
   the same full link the 1.7.12 GPS code got 13 of 20 through.
+- In the same emulator with the real Bluetooth host stack, a simulated radio and a client that links the way Wardrive Go
+  3.2.95 does: linking, relinking, positions once a second, linking after a USB session, after a pairing and with a
+  pairing the dongle no longer knows, and the two link faults below.
 - Not covered by any of these: the real pins and wiring, a real I2C module, the native USB port, the C5's radios, and
   Wardrive Go itself.
 
@@ -149,6 +162,13 @@ an emulator, not yet with a real module on a real dongle.
   as well, and the next merge moves this one up again. CAPS sends
   `board=generic model=tdongle_c5` (it's in the "newer" list), `led=ring1`, `disp=160x80`. Added to the `screen` flag
   in `ext_build` and to `board_pin_busy` (0-7, 10, 23, 28).
+- **Bluetooth links that go nowhere** (in 1.7.12 as released, fixed here for every board):
+  - A connection that broke in its first moments, before the two radios had exchanged versions, left the board silent:
+    it couldn't be found again until a restart or a USB session. The stack still held that link's only slot when the
+    firmware restarted advertising from the event. It now restarts once the slot is free, and every 5 s it checks that a
+    free board is advertising.
+  - A connection that nothing ever used kept the board from everyone else for as long as it lasted. It is let go after
+    60 s without a subscription or a write, and the board is then shown as free, not as waiting for its holder.
 - **Start order:** in `board_init`, `lcd_start`, then `led_start` (APA102 path, no RMT channel; its 3.5 KB task also
   polls the button).
 - **`FW_TAG` is `" tdongle"`** in this build. `FW_VERSION` stays upstream's (`1.7.12`), so the app's update check is

@@ -251,6 +251,10 @@ static bool s_holder_ios = false;
 enum { LINK_END_NONE = 0, LINK_END_RELEASED = 1, LINK_END_LOST = 2 };
 static uint8_t s_link_end = LINK_END_NONE;
 static bool s_release_req = false;   // this Bluetooth link's app said `bye`: it's letting the board go on purpose
+static volatile bool s_link_used = false;   // this Bluetooth link's host subscribed or wrote something (see beacon_tick)
+static uint32_t s_lost_ms = 0;       // when a link in use was last lost
+#define LINK_SETUP_MS 60000          // a link nobody uses by then is let go: apps allow 8 s a step, and may queue behind other boards
+#define LINK_BACK_MS  60000          // other phones leave a lost board to its holder this long (PROTOCOL.md, advert extras)
 static struct ble_npl_callout s_beacon_tick;
 static struct ble_npl_callout s_link_switch;   // USB session opened/closed: hand the Bluetooth side over (usb_link_switch)
 static struct ble_npl_callout s_cmd_drain;     // runs commands written over BLE after their write response (cmd_drain)
@@ -2509,6 +2513,7 @@ static void ota_begin(const char *args) {
 }
 
 static int on_ota_write(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg) {
+    s_link_used = true;
     (void)conn; (void)attr; (void)arg;
     if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return BLE_ATT_ERR_UNLIKELY;
     if (!s_ota_active || !s_ota_buf || s_ota_src != SINK_BLE) return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
@@ -5020,6 +5025,7 @@ static void usb_session_end(usb_port_t *p, const char *reason) {
         plan_reset_to_all();
         s_holder[0] = '\0'; s_holder_ios = false;
         s_link_end = reason && !strcmp(reason, "host") ? LINK_END_RELEASED : LINK_END_LOST;
+        if (s_link_end == LINK_END_LOST) s_lost_ms = (uint32_t)(esp_timer_get_time() / 1000);
         offline_begin();
     }
     if (s_link_ready) ble_npl_callout_reset(&s_link_switch, 0);   // connectable again once no USB host is left
@@ -5499,6 +5505,7 @@ static void ble_cmds_for(uint32_t ms) {
 static int on_command_write(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg) {
     (void)conn; (void)attr; (void)arg;
     if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return BLE_ATT_ERR_UNLIKELY;
+    s_link_used = true;
     if (s_link_ready && s_cmd_head - s_cmd_tail < CMD_RING) {
         uint32_t i = s_cmd_head % CMD_RING;
         uint16_t got = 0;
@@ -5686,7 +5693,17 @@ static void start_beacon(void) {
     if (rc != 0) ESP_LOGW(TAG, "status beacon didn't start: %d", rc);
 }
 
+// A phone that's already waiting can connect the instant the board advertises. A link that lands while the radios are
+// still starting up corrupts memory inside the Wi-Fi/Bluetooth stack (bench 2026-10-22: ~1 in 6 boots, crash ~15 s
+// later), so the first advertising waits until startup has settled.
+#if CONFIG_WARDRIVEESP_BENCH_NO_ADV_SETTLE
+#define ADV_SETTLE_MS 1   // bench: 1.6.3 timing, to reproduce the early-link corruption
+#else
+#define ADV_SETTLE_MS 2000
+#endif
+
 // Every 5 s (and right after `iam`): fresh temperature, and new advertising data when anything in it changed.
+// It also keeps the board findable: a link nobody uses doesn't hold it, and a free board always advertises.
 static void beacon_tick(struct ble_npl_event *ev) {
     (void)ev;
     heap_check("beacon tick");
@@ -5694,8 +5711,14 @@ static void beacon_tick(struct ble_npl_event *ev) {
     float t;
     if (s_tsens && temperature_sensor_get_celsius(s_tsens, &t) == ESP_OK) s_temp_c = (int8_t)(t < -127 ? -127 : t > 127 ? 127 : t);
 #endif
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE && !s_link_used && now - s_conn_since_ms >= LINK_SETUP_MS) {
+        ESP_LOGW(TAG, "nothing set this link up in %d s: letting it go", LINK_SETUP_MS / 1000);
+        (void)ble_gap_terminate(s_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+    }
     uint8_t b[BEACON_FIXED + HOLDER_MAX];
     bool linked = host_linked();
+    if (!linked && s_ble_synced && now >= ADV_SETTLE_MS && !ble_gap_adv_active()) start_advertising();   // it didn't start, or stopped
     size_t n = beacon_payload(b, linked);
     s_ext_frame ^= 1;   // the other half of the advert extras, so every tick rewrites the advert
     if (n != s_beacon_last_len || memcmp(b, s_beacon_last, n) != 0) {
@@ -5714,7 +5737,12 @@ static int on_gap_event(struct ble_gap_event *event, void *arg) {
     (void)arg;
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
-        if (event->connect.status != 0) { start_advertising(); return 0; }
+        if (event->connect.status != 0) {   // it broke while the radios were still introducing themselves
+            // The stack drops that link's slot only after this event, and refuses to advertise until then. Later, from
+            // the event queue (usb_link_switch), it works; from here the board stayed silent until a restart.
+            ble_npl_callout_reset(&s_link_switch, 0);
+            return 0;
+        }
         s_conn_handle = event->connect.conn_handle;
         s_conns++;
         offline_end();
@@ -5722,6 +5750,7 @@ static int on_gap_event(struct ble_gap_event *event, void *arg) {
         s_cp_sinks &= (uint8_t)~SINK_BLE;   // co-processor results only after this link asks (`coproc`)
         s_holder[0] = '\0'; s_holder_ios = false;
         s_release_req = false;
+        s_link_used = false;
         s_conn_since_ms = (uint32_t)(esp_timer_get_time() / 1000);
         s_notify_enabled = false;
         if (!s_usb_sessions) {
@@ -5741,7 +5770,11 @@ static int on_gap_event(struct ble_gap_event *event, void *arg) {
         heap_check("ble disconnect");
         s_last_disc_reason = (uint32_t)event->disconnect.reason;
         s_last_disc_ms = (uint32_t)(esp_timer_get_time() / 1000);
-        s_link_end = s_release_req ? LINK_END_RELEASED : LINK_END_LOST;   // told to the next phone in the advert extras
+        // Told to the next phone in the advert extras. A link that was never used (Android's pairing screen, an app that
+        // gave up) had no holder to wait for: the board is free, unless an earlier holder may still be on its way back.
+        if (s_release_req) s_link_end = LINK_END_RELEASED;
+        else if (s_link_used) { s_link_end = LINK_END_LOST; s_lost_ms = s_last_disc_ms; }
+        else if (s_link_end != LINK_END_LOST || s_last_disc_ms - s_lost_ms >= LINK_BACK_MS) s_link_end = LINK_END_RELEASED;
         s_release_req = false;
         s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         s_notify_enabled = false;
@@ -5763,6 +5796,7 @@ static int on_gap_event(struct ble_gap_event *event, void *arg) {
     case BLE_GAP_EVENT_SUBSCRIBE:
         if (event->subscribe.attr_handle != s_tx_val_handle) return 0;
         s_notify_enabled = event->subscribe.cur_notify;
+        if (s_notify_enabled) s_link_used = true;
         ESP_LOGI(TAG, "notifications %s", s_notify_enabled ? "on" : "off");
         heap_check("subscribe");
         if (s_notify_enabled) host_joined(SINK_BLE);
@@ -5783,14 +5817,6 @@ static int on_gap_event(struct ble_gap_event *event, void *arg) {
     }
 }
 
-// A phone that's already waiting can connect the instant the board advertises. A link that lands while the radios are
-// still starting up corrupts memory inside the Wi-Fi/Bluetooth stack (bench 2026-10-22: ~1 in 6 boots, crash ~15 s
-// later), so the first advertising waits until startup has settled.
-#if CONFIG_WARDRIVEESP_BENCH_NO_ADV_SETTLE
-#define ADV_SETTLE_MS 1   // bench: 1.6.3 timing, to reproduce the early-link corruption
-#else
-#define ADV_SETTLE_MS 2000
-#endif
 static struct ble_npl_callout s_adv_settle;
 
 /// Free board: connectable advertising. Held over USB: the busy beacon, and no phone can link (USB-only, 1.6.6).
