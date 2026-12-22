@@ -72,10 +72,12 @@ the other way round:
 | next to the round battery | **VCC** | **GND** |
 
 GND goes to the dongle's GND (black in a Qwiic cable), VCC to 3.3 V (red), TXD to GPIO 12 (yellow), RXD to GPIO 11 (blue)
-or nowhere. A plain Qwiic cable fits neither version. The version is printed next to the battery, but that it is what
-decides the pinout is an inference (the 2024 specification pictures a V1.0 board), and reversed power can destroy the
-module. So check before the first power-up: with nothing plugged in, the pin with continuity to the metal shield should
-be GND.
+or nowhere. A plain Qwiic cable fits neither version. The version is printed next to the battery.
+
+The V1.1 column is confirmed on a real board: wired like that the dongle powers up, and with VCC and GND swapped it shorts
+the dongle's supply. The V1.0 column is only what the 2024 specification says (it pictures a V1.0 board). On any board but
+a V1.1, check before the first power-up: with nothing plugged in, the pin with continuity to the metal shield should be
+GND.
 
 **What the app gets.** The position goes to Wardrive Go inside the WardriveESP protocol, as a `WD:GPS` line a second
 ([PROTOCOL.md](PROTOCOL.md) "GPS"), over Bluetooth or the USB session, whichever is linked. It is never given to Android
