@@ -48,16 +48,34 @@ module at boot or whenever it is plugged in, and finds it again after it was unp
 | 3 | GPIO 11 | RX (may stay unconnected) | SDA |
 | 4 | GPIO 12 | TX | SCL |
 
-- **UART modules:** any that send NMEA, at 4800, 9600, 19200, 38400, 57600, 115200, 230400 or 460800 baud. If the
-  module's TX ended up on GPIO 11 instead, that works too. The dongle only listens, it never sends to the module.
+- **UART modules:** any that send NMEA, at 4800, 9600, 19200, 38400, 57600, 115200, 230400, 256000 or 460800 baud.
+  If the module's TX ended up on GPIO 11 instead, that works too. The dongle only listens, it never sends to the module.
+  **Many have the same plug with their pins in another order**, so a plain Qwiic cable can put power on the wrong ones:
+  go by the module's own pinout, not by the plug.
 - **I2C modules:** u-blox at 0x42 (with NMEA on I2C on, its default), MediaTek at 0x10 (PA1010D, XA1110, L76-L) and the
   Quectel LC76G at 0x50/0x54/0x58. The board has no I2C pull-ups of its own; Qwiic modules bring theirs.
 - **How it looks for one:** it listens on both wires first (about 5 s), because a UART module drives its wire and an I2C
   clock must not pull against it. Only when both are silent does it try I2C. On an empty port it looks again every 5 s.
-  A module at 9600 baud is found within a second, an I2C one in 5 to 10 s, one at another baud rate in up to 20 s.
+  A module at 9600 baud is found within a second, an I2C one in 5 to 10 s, one at another baud rate in up to 22 s.
 - **Not for other Qwiic devices:** leave out boards with a memory chip (EEPROM) at I2C address 0x50. An LC76G's first
   command is a write to that address, and a single-bank memory chip there can't be told apart from an LC76G, so the
   command would land in its memory.
+
+**DL18Z6A** (Dalang, AT6558R chip, UART, 9600 baud as it comes). Two versions of its specification exist, with VCC and GND
+the other way round:
+
+| Pin of the module | V1.1 board | V1.0 board (specification of 2024.05.24) |
+|---|---|---|
+| next to the PPS/POWER LEDs | **GND** | **VCC** |
+| second | TXD | TXD |
+| third | RXD | RXD |
+| next to the round battery | **VCC** | **GND** |
+
+GND goes to the dongle's GND (black in a Qwiic cable), VCC to 3.3 V (red), TXD to GPIO 12 (yellow), RXD to GPIO 11 (blue)
+or nowhere. A plain Qwiic cable fits neither version. The version is printed next to the battery, but that it is what
+decides the pinout is an inference (the 2024 specification pictures a V1.0 board), and reversed power can destroy the
+module. So check before the first power-up: with nothing plugged in, the pin with continuity to the metal shield should
+be GND.
 
 **What the app gets.** The position goes to Wardrive Go inside the WardriveESP protocol, as a `WD:GPS` line a second
 ([PROTOCOL.md](PROTOCOL.md) "GPS"), over Bluetooth or the USB session, whichever is linked. It is never given to Android
@@ -86,11 +104,12 @@ this change keeps its old setting, and the build stops and says so: delete `buil
 
 - `tools/nmea_test.c`: the sentences, which positions count, and the pacing.
 - `tools/qwiic_gps_test.c`: finding and reading simulated modules of every kind above, at every baud rate, on both
-  wires, asleep, unplugged and swapped, and leaving everything else alone.
+  wires, asleep, unplugged and swapped, and leaving everything else alone. The DL18Z6A is one of them: its chip's
+  sentences, in its order.
 - In Espressif's QEMU (an ESP32-C3 build, as it has no C5; the radios stood in for, a UART module on the emulated UART):
   the firmware itself, in a USB session and on a Bluetooth link kept full by the Wi-Fi scan's lines. 20 of 20 positions
-  arrived on each, at most 0.35 s after the module said them; on the same full link the 1.7.12 GPS code got 13 of 20
-  through.
+  arrived on each, at most 0.35 s after the module said them (0.65 s with a DL18Z6A's sentences, whose RMC comes last); on
+  the same full link the 1.7.12 GPS code got 13 of 20 through.
 - Not covered by any of these: the real pins and wiring, a real I2C module, the native USB port, the C5's radios, and
   Wardrive Go itself.
 

@@ -21,17 +21,27 @@ void vTaskDelay(uint32_t ticks) { if (ticks) T = (T / 10000 + ticks) * 10000; } 
 enum { EMPTY, UART_MOD, SIM_UBLOX, SIM_MTK, SIM_LC76G, NOISE, EEPROM_1, EEPROM_8, SCL_LOW, OTHER_10 };
 static int plug;
 static int mod_pin, mod_baud;
+static bool casic;             // it says what an AT6558R does (the DL18Z6A), in its order: GGA first, RMC last
 static int64_t plugged_at;      // power-up: the first burst comes PHASE after it, then one a second
 #define PHASE 370000
 
-/// What a module says in second s, about 480 bytes.
+/// What a module says in second s, about 480 bytes (an AT6558R with a good view of the sky: 820).
 static size_t burst(int s, char *out) {
     size_t n = 0;
-    const char *f[] = { "GNRMC,%06d.00,A,4807.03800,N,01131.00000,E,0.004,,221226,,,A,V", "GNVTG,,T,,M,0.004,N,0.007,K,A",
+    static const char *const AT6558R[] = {
+        "GNGGA,%06d.000,4807.03800,N,01131.00000,E,1,14,0.9,545.4,M,46.9,M,,", "GNGLL,4807.03800,N,01131.00000,E,%06d.000,A,A",
+        "GNGSA,A,3,03,04,06,09,17,19,22,28,,,,,1.6,0.9,1.3,1", "GNGSA,A,3,07,10,21,22,34,42,,,,,,,1.6,0.9,1.3,4",
+        "GPGSV,3,1,12,01,09,152,,03,46,094,20,04,79,090,21,06,55,294,22,0", "GPGSV,3,2,12,07,08,177,,09,63,224,25,11,14,316,,17,17,230,31,0",
+        "GPGSV,3,3,12,19,26,247,33,22,23,046,30,28,31,080,29,31,23,046,,0", "BDGSV,3,1,10,07,45,190,33,10,60,211,35,21,38,080,31,22,71,020,36,0",
+        "BDGSV,3,2,10,34,40,300,32,42,28,140,30,08,12,170,,13,09,200,,0", "BDGSV,3,3,10,26,05,320,,44,11,045,,0",
+        "GNRMC,%06d.000,A,4807.03800,N,01131.00000,E,0.00,171.37,221226,,,A,V", "GNVTG,171.37,T,,M,0.00,N,0.00,K,A",
+        "GNZDA,%06d.000,22,12,2026,00,00", "GPTXT,01,01,01,ANTENNA OK" };
+    static const char *const UBX[] = { "GNRMC,%06d.00,A,4807.03800,N,01131.00000,E,0.004,,221226,,,A,V", "GNVTG,,T,,M,0.004,N,0.007,K,A",
                         "GNGGA,%06d.00,4807.03800,N,01131.00000,E,1,11,0.92,545.4,M,46.9,M,,", "GNGSA,A,3,03,04,06,13,14,17,19,22,,,,,1.61,0.92,1.32,1",
                         "GPGSV,3,1,11,03,03,111,00,04,15,270,00,06,01,010,00,13,06,292,00,1", "GPGSV,3,2,11,14,25,170,00,16,57,208,39,18,67,296,40,19,40,246,00,1",
                         "GPGSV,3,3,11,22,42,067,42,24,14,311,43,27,05,244,00,,,,,1", "GNGLL,4807.03800,N,01131.00000,E,%06d.00,A,A" };
-    for (size_t i = 0; i < sizeof(f) / sizeof(f[0]); i++) {
+    const char *const *f = casic ? AT6558R : UBX;
+    for (size_t i = 0; i < (casic ? sizeof(AT6558R) / sizeof(AT6558R[0]) : sizeof(UBX) / sizeof(UBX[0])); i++) {
         char b[120];
         uint8_t sum = 0;
         snprintf(b, sizeof(b), f[i], 100000 + s / 60 * 100 + s % 60);
@@ -259,7 +269,7 @@ static void finds(const char *what, const char *want, int64_t max_ms) {
     }
     printf("%-34s %-32s found in %5lld ms, %3d sentences a minute, GGA at most %4lld ms old\n", what, qwiic_gps_name(),
            (long long)took, good, (long long)worst / 1000);
-    CHECK(good >= 59 * 8 && !missed, "%d sentences, %d seconds missing", good, missed);
+    CHECK(good >= 59 * (casic ? 14 : 8) && !missed, "%d sentences, %d seconds missing", good, missed);
     CHECK(worst < 1000000, "%s: a position %lld ms old", what, (long long)worst / 1000);
     CHECK(!wrong_steps, "%d transfers too close together", wrong_steps);
     qwiic_gps_close();
@@ -279,8 +289,14 @@ static void nothing(const char *what, int64_t max_ms) {
 
 int main(void) {
     T = 5000000;
-    static const int BAUDS[] = { 9600, 4800, 19200, 38400, 57600, 115200, 230400, 460800 };
+    static const int BAUDS[] = { 9600, 4800, 19200, 38400, 57600, 115200, 230400, 256000, 460800 };
     plug_in(EMPTY, 0, 0); nothing("empty port", 6000);
+    // A DL18Z6A: 9600 baud as it comes (the rate tried first at boot), 256000 the most its chip does. Its TXD goes to GPIO 12, or to 11.
+    casic = true;
+    plug_in(UART_MOD, 12, 9600); finds("DL18Z6A", "UART on GPIO 12, 9600 baud", 1500);
+    plug_in(UART_MOD, 11, 9600); finds("DL18Z6A, TXD on GPIO 11", "UART on GPIO 11, 9600 baud", 4000);
+    plug_in(UART_MOD, 12, 256000); finds("DL18Z6A at 256000", "UART on GPIO 12, 256000 baud", 23000);
+    casic = false;
     for (int pin = 12; pin >= 11; pin--)
         for (size_t i = 0; i < sizeof(BAUDS) / sizeof(BAUDS[0]); i++) {
             char what[60], want[60];

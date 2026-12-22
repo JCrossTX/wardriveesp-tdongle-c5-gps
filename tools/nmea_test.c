@@ -54,8 +54,9 @@ static int pace(const ev_t *e, int n, uint32_t *gap, uint32_t *late) {
     return out;
 }
 
-/// A module at `hz` for `secs`: RMC then GGA (or only one of them), `lag` ms apart, each burst up to `jitter` ms late.
-static int run(const char *what, int hz, int secs, uint32_t lag, uint32_t jitter, bool rmc, bool gga, uint32_t start,
+/// A module at `hz` for `secs`: RMC then GGA (or only one of them), `lag` ms apart (below 0: GGA then RMC), each burst
+/// up to `jitter` ms late.
+static int run(const char *what, int hz, int secs, int lag, uint32_t jitter, bool rmc, bool gga, uint32_t start,
                int want_min, int want_max, uint32_t want_late) {
     static ev_t e[20000];
     int n = 0;
@@ -63,8 +64,9 @@ static int run(const char *what, int hz, int secs, uint32_t lag, uint32_t jitter
     for (int k = 0; k < hz * secs; k++) {
         uint32_t at = start + (uint32_t)(k * 1000 / hz) + (jitter ? (uint32_t)rand() % jitter : 0);
         double utc = 100000 + (double)k / hz;
-        if (rmc) e[n++] = (ev_t){ at, NMEA_FIX, false, utc };
-        if (gga) e[n++] = (ev_t){ at + (rmc ? lag : 0), NMEA_FIX, true, utc };
+        bool first = lag < 0;   // GGA?
+        if (first ? gga : rmc) e[n++] = (ev_t){ at, NMEA_FIX, first, utc };
+        if (first ? rmc : gga) e[n++] = (ev_t){ at + (rmc && gga ? (uint32_t)abs(lag) : 0), NMEA_FIX, !first, utc };
     }
     uint32_t gap, late;
     int out = pace(e, n, &gap, &late);
@@ -127,10 +129,31 @@ int main(void) {
     CHECK(says("GPGSV,3,1,11,03,03,111,00,04,15,270,00,06,01,010,00,13,06,292,00") == NMEA_OTHER, "GSV");
     CHECK(says("GNTXT,01,01,02,GGA") == NMEA_OTHER && says("GGA") == NMEA_OTHER && says("PUBX,00,1") == NMEA_OTHER, "others");
 
+    // An AT6558R (the DL18Z6A's chip): the examples of its protocol specification, and what one said while it had no
+    // fix, with the checksums they came with; then its estimated positions, which it calls valid.
+    static const struct { const char *s; nmea_says_t want; const char *what; } AT[] = {
+        { "$GPGGA,235316.000,2959.9925,S,12000.0090,E,1,06,1.21,62.77,M,0.00,M,,*7B\r\n", NMEA_FIX, "AT6558R GGA" },
+        { "$GPRMC,235316.000,A,2959.9925,S,12000.0090,E,0.009,75.020,020711,,,A*45\r\n", NMEA_FIX, "AT6558R RMC" },
+        { "$GNGGA,,,,,,0,00,25.5,,,,,,*64\r\n", NMEA_VOID, "AT6558R GGA, no fix" },
+        { "$GNRMC,,V,,,,,,,,,,N,V*37\r\n", NMEA_VOID, "AT6558R RMC, no fix" },
+        { "$GNRMC,,V,,,,,,,,,,M*4E\r\n", NMEA_VOID, "AT6558R RMC, a saved position" },
+        { "$GNGLL,,,,,,V,N*7A\r\n", NMEA_OTHER, "AT6558R GLL" },
+        { "$GNGSA,A,1,,,,,,,,,,,,,25.5,25.5,25.5,1*01\r\n", NMEA_OTHER, "AT6558R GSA" },
+        { "$BDGSV,1,1,00,0*74\r\n", NMEA_OTHER, "AT6558R GSV" },
+        { "$GNZDA,,,,,,*56\r\n", NMEA_OTHER, "AT6558R ZDA" },
+        { "$GPTXT,01,01,01,ANTENNA OPEN*25\r\n", NMEA_OTHER, "AT6558R TXT" } };
+    for (size_t i = 0; i < sizeof(AT) / sizeof(AT[0]); i++) {
+        CHECK(feed(&l, AT[i].s) == 1, AT[i].what);
+        CHECK(nmea_says(l.buf, utc, &gga) == AT[i].want, AT[i].what);
+    }
+    CHECK(says("GNGGA,154110.992,4807.03800,N,01131.00000,E,6,04,2.9,-45.3,M,48.3,M,,") == NMEA_VOID, "AT6558R GGA, estimated");
+    CHECK(says("GNRMC,154110.992,A,4807.03800,N,01131.00000,E,5.51,171.37,221226,,,E,V") == NMEA_VOID, "AT6558R RMC, estimated");
+
     // One position a second, fresh.
     run("1 Hz", 1, 600, 50, 0, true, true, 0, 599, 600, 60);
     run("1 Hz, bursts up to 90 ms late", 1, 600, 50, 90, true, true, 0, 590, 600, 70);
     run("1 Hz at 4800 baud, GGA 450 ms after RMC", 1, 600, 450, 0, true, true, 0, 599, 600, 460);
+    run("1 Hz at 9600 baud, RMC 640 ms after GGA", 1, 600, -640, 0, true, true, 0, 599, 600, 310);   // AT6558R
     run("1 Hz, GGA only", 1, 600, 0, 0, false, true, 0, 599, 600, 310);
     run("1 Hz, RMC only", 1, 600, 0, 0, true, false, 0, 599, 600, 310);
     run("5 Hz", 5, 600, 20, 0, true, true, 0, 595, 601, 40);

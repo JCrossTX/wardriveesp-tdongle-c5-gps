@@ -32,7 +32,8 @@
 #define I2C_XFER_MS  500    // an LC76G holds the clock for up to about 200 ms while it gets an answer ready
 #define I2C_WAIT_US  100000 // how long one clock may be held; the C5's limit is about this
 
-static const int BAUDS[] = { 9600, 38400, 115200, 57600, 19200, 4800, 230400, 460800 };
+// 256000 is the most an AT6558R does (the DL18Z6A, ATGM336H and L76K); 230400 is too far from it to read it.
+static const int BAUDS[] = { 9600, 38400, 115200, 57600, 19200, 4800, 230400, 256000, 460800 };
 
 enum { NONE, ON_UART, UBLOX, MTK, LC76G };
 // The I2C modules. Gaps in ms before the next read: after one that brought text, and after one that didn't. `talk`:
