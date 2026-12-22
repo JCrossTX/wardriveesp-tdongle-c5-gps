@@ -68,6 +68,8 @@
 #include "lcd.h"
 #include "apcount.h"
 #include "sdrun.h"
+#include "nmea.h"
+#include "qwiic_gps.h"
 #if SOC_MODEM_CLOCK_SUPPORTED
 #include "esp_private/esp_modem_clock.h"
 #include "hal/modem_syscon_ll.h"
@@ -325,8 +327,8 @@ static volatile uint32_t s_bt_windows   = 0;
 static volatile uint32_t s_bt_last      = 0;
 static volatile uint32_t s_bt_dropped   = 0;
 
-// GPS role (PROTOCOL.md "GPS", firmware 1.4+): an optional UART NMEA receiver. The task runs continuously and
-// emits WD:GPS whenever it parses a valid fix; the phone uses it as a location source when its own fix is stale
+// GPS role (PROTOCOL.md "GPS", firmware 1.4+): an optional NMEA receiver, on a UART (on the T-Dongle C5's Qwiic port
+// also on I2C, see qwiic_gps.c). The task runs continuously and emits WD:GPS whenever it parses a valid fix; the phone uses it as a location source when its own fix is stale
 // or absent. `s_gps_present` is set only once a valid fix is parsed (runtime presence-detection, like s_has_5g),
 // so a board without a GPS wired up never claims the capability. It's read by WD:CAPS whether or not GPS is
 // compiled in (always 0 then), so it lives outside the build guard; the fix fields only exist when GPS is on.
@@ -433,13 +435,14 @@ static char    s_line[384];   // WD:CAPS with every board key and 42 channels ru
 // caps and the rest from the host task, `sd read` from the health task. Field 2026-11-03: a board linked while sweeping
 // all 42 channels filled every buffer, its caps answer was dropped, so it never got a channel plan and kept flooding,
 // and every `sd read` reply was lost with it. The stream repeats what it hears; an answer is asked for once.
+// A T-Dongle C5's position goes with the answers: one short line a second, worthless late, and nothing repeats it.
 #define REPLY_ROOM 6
 
 /// Buffers a sender must leave free: the stream leaves REPLY_ROOM more than answers do (never so many that a small
 /// pool starves the stream).
 static int tx_keep(void) {
     TaskHandle_t me = xTaskGetCurrentTaskHandle();
-    if (me == s_host_task || me == s_health_task) return TX_RESERVE;
+    if (me == s_host_task || me == s_health_task || (QWIIC_GPS && me == s_gps_task)) return TX_RESERVE;
     int keep = TX_RESERVE + REPLY_ROOM, most = (int)os_msys_count() - 2;
     return keep < most ? keep : (most > TX_RESERVE ? most : TX_RESERVE);
 }
@@ -500,7 +503,8 @@ static void send_ack(void) {
 
 static void send_chunks_locked(const char *buf, size_t n) {
     size_t step = max_payload_per_notify();
-    bool host = xTaskGetCurrentTaskHandle() == s_host_task;
+    TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    bool host = me == s_host_task, reply = me == s_health_task || (QWIIC_GPS && me == s_gps_task);
     for (size_t off = 0; off < n; off += step) {
         size_t chunk = (n - off < step) ? n - off : step;
         // A line that has started goes out whole: one frame dropped from its middle reaches the phone as a damaged
@@ -515,10 +519,10 @@ static void send_chunks_locked(const char *buf, size_t n) {
             while (!tx_room() && s_bt_up && s_conn_handle != BLE_HS_CONN_HANDLE_NONE && esp_timer_get_time() < until)
                 vTaskDelay(1);
         // A frame with no room is tried again for up to 2 s: every later frame of a line that has started, and the first
-        // one of a command's reply (the health task). A scan line's first frame is still dropped when there's no room,
-        // as before, and the host task, which must never wait, never tries again.
+        // one of a command's reply (the health task) or a T-Dongle C5's position. A scan line's first frame is still
+        // dropped when there's no room, as before, and the host task, which must never wait, never tries again.
         int r = send_frame(FR_DATA, (const uint8_t *)buf + off, chunk);
-        bool again = !host && (off || xTaskGetCurrentTaskHandle() == s_health_task);
+        bool again = !host && (off || reply);
         while (r == 0 && again && esp_timer_get_time() < until) {
             vTaskDelay(1);
             r = send_frame(FR_DATA, (const uint8_t *)buf + off, chunk);
@@ -885,6 +889,96 @@ static void gps_where(sdrun_ap_t *r) {
     r->acc_m = s_gps_hdop > 0 ? s_gps_hdop * 5.0f : 0;   // the usual rough figure: HDOP x 5 m
 }
 
+/// WD:GPS with the last fix, to every linked host (nothing goes out when there is none).
+static void gps_emit(uint32_t now) {
+    char latb[20], lonb[20], altb[16];
+    fmt_fixed(latb, sizeof(latb), s_gps_lat, 1000000, 6);
+    fmt_fixed(lonb, sizeof(lonb), s_gps_lon, 1000000, 6);
+    if (s_gps_has_alt) {
+        fmt_fixed(altb, sizeof(altb), s_gps_alt, 10, 1);
+        send_line("WD:GPS ts=%lu lat=%s lon=%s alt=%s fix=1 sats=%d",
+                  (unsigned long)now, latb, lonb, altb, s_gps_sats);
+    } else {
+        send_line("WD:GPS ts=%lu lat=%s lon=%s fix=1 sats=%d",
+                  (unsigned long)now, latb, lonb, s_gps_sats);
+    }
+}
+
+#if QWIIC_GPS
+// T-Dongle C5: the GPS is a module on the Qwiic port, UART or I2C (qwiic_gps.c), plugged in at any time.
+#define GPS_LOST_MS   10000   // this long without one good sentence: unplugged, look for a module again
+#define GPS_LOOK_MS   5000    // between looks at an empty port
+
+/// Before a position goes out: makes sure every host knows gps=1, or it may not look for positions. A host that linked
+/// before the first fix was told gps=0. One that linked after it was told in the link header, but on Bluetooth that
+/// comes from the host task, which drops lines on a busy link: say it again from here, 2 s after each link. Also
+/// called without a position, to notice links.
+static void gps_tell_hosts(uint32_t now, bool position) {
+    static bool said;            // the first fix has been announced
+    static uint8_t hosts, tell;  // sinks linked now, and those to tell again
+    static uint32_t tell_at;
+    uint8_t linked = s_usb_sessions;
+    if (s_bt_up && s_conn_handle != BLE_HS_CONN_HANDLE_NONE && s_notify_enabled) linked |= SINK_BLE;
+    if (linked & ~hosts) { tell |= linked & ~hosts; tell_at = now + 2000; }
+    hosts = linked;
+    tell &= linked;
+    if (!position) return;
+    if (!said) { said = true; tell = 0; send_caps_line(); }
+    else if (tell && (int32_t)(now - tell_at) >= 0) { send_caps_to(tell); tell = 0; }
+}
+
+/// One good sentence: into the state above, and to the app when it completes a position that is due.
+static void gps_sentence(char *line, nmea_pace_t *pace, uint32_t now) {
+    char utc[NMEA_UTC];
+    bool gga;
+    nmea_says_t says = nmea_says(line, utc, &gga);
+    if (says == NMEA_OTHER) return;
+    s_gps_talking = true;
+    if (says == NMEA_FIX) handle_nmea(line);   // a position not measured from satellites never gets there
+    nmea_pace_note(pace, says, gga, utc, now);
+}
+
+static void gps_task(void *arg) {
+    (void)arg;
+    static nmea_line_t line;
+    static nmea_pace_t pace;
+    bool said_none = false;
+    for (;;) {
+        if (!qwiic_gps_find(UART_NUM_1)) {
+            if (!said_none) ESP_LOGI(TAG, "GPS: none on the Qwiic port (GPIO %d/%d) yet, looking every few seconds", QWIIC_TX_SDA, QWIIC_RX_SCL);
+            said_none = true;
+            vTaskDelay(pdMS_TO_TICKS(GPS_LOOK_MS));
+            continue;
+        }
+        ESP_LOGI(TAG, "GPS: %s", qwiic_gps_name());
+        said_none = false;
+        s_gps_has_alt = false;   // the last module's
+        s_gps_sats = 0;
+        line.len = 0;
+        pace = (nmea_pace_t){ 0 };
+        uint32_t now = (uint32_t)(esp_timer_get_time() / 1000), heard = now;
+        while (now - heard < GPS_LOST_MS) {
+            const uint8_t *d;
+            int n = qwiic_gps_read(&d, 100);
+            now = (uint32_t)(esp_timer_get_time() / 1000);
+            gps_tell_hosts(now, false);
+            for (int i = 0; i <= n || i == 0; i++) {   // once more after the last byte: a position can be due without one
+                if (i < n) {
+                    if (!nmea_feed(&line, d[i])) continue;
+                    heard = now;
+                    gps_sentence(line.buf, &pace, now);
+                }
+                if (qwiic_gps_behind() || !nmea_pace_ready(&pace, now)) continue;   // its newest is still to come
+                gps_tell_hosts(now, true);
+                gps_emit(now);
+            }
+        }
+        ESP_LOGW(TAG, "GPS: %s went silent, looking again", qwiic_gps_name());
+        qwiic_gps_close();
+        s_gps_talking = false;
+    }
+}
+#else
 static bool board_pin_busy(int gpio);
 static bool board_is_awok(void);
 static bool board_gps14(void);
@@ -974,20 +1068,11 @@ static void gps_task(void *arg) {
         uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
         if (s_gps_dirty && now - last_emit >= 1000) {
             s_gps_dirty = false; last_emit = now;
-            char latb[20], lonb[20], altb[16];
-            fmt_fixed(latb, sizeof(latb), s_gps_lat, 1000000, 6);
-            fmt_fixed(lonb, sizeof(lonb), s_gps_lon, 1000000, 6);
-            if (s_gps_has_alt) {
-                fmt_fixed(altb, sizeof(altb), s_gps_alt, 10, 1);
-                send_line("WD:GPS ts=%lu lat=%s lon=%s alt=%s fix=1 sats=%d",
-                          (unsigned long)now, latb, lonb, altb, s_gps_sats);
-            } else {
-                send_line("WD:GPS ts=%lu lat=%s lon=%s fix=1 sats=%d",
-                          (unsigned long)now, latb, lonb, s_gps_sats);
-            }
+            gps_emit(now);
         }
     }
 }
+#endif  // QWIIC_GPS
 #endif  // CONFIG_WARDRIVEESP_GPS_ENABLE
 #if !CONFIG_WARDRIVEESP_GPS_ENABLE
 static void gps_where(sdrun_ap_t *r) { r->fix = false; }
@@ -2660,7 +2745,7 @@ static const board_def_t BOARDS[] = {
 };
 static board_t s_board = BOARD_NONE;
 static bool board_is_awok(void) { return s_board == BOARD_AWOK_DUAL_C5; }
-static bool board_gps14(void) {   // GPS on GPIO 14 (GhostESP / Marauder configs: GPS_UART_RX_PIN 14)
+__attribute__((unused)) static bool board_gps14(void) {   // GPS on GPIO 14 (GhostESP / Marauder configs: GPS_UART_RX_PIN 14)
     return s_board == BOARD_AWOK_DUAL_C5 || s_board == BOARD_MINI_V3 || s_board == BOARD_KOKO_V8;
 }
 static volatile int s_batt_pct = -1;    // state of charge, -1 = unknown
@@ -2974,7 +3059,8 @@ static void led_stop(void) {
 }
 
 // Run the ring a board identity calls for, now: start it, stop it, or restart it on another pin or pixel count.
-static void led_apply(int gpio, int pixels) {
+// (Unused in a build without the co-processor link, like the T-Dongle C5's.)
+__attribute__((unused)) static void led_apply(int gpio, int pixels) {
     if (pixels > LED_MAX) pixels = LED_MAX;
     if (s_led_task && (pixels <= 0 || gpio != s_led_gpio || pixels != s_led_n)) led_stop();
     if (pixels > 0 && !s_led_task) led_start(gpio, pixels);
@@ -3360,8 +3446,9 @@ static void battery_read(void) {
 }
 #endif
 
-/// A pin the board's own hardware uses, so a GPS probe must leave it alone (the Crumb's gauge bus).
-static bool board_pin_busy(int gpio) {
+/// A pin the board's own hardware uses, so a GPS probe must leave it alone (the Crumb's gauge bus). Unused on the
+/// T-Dongle C5, whose GPS port is fixed.
+__attribute__((unused)) static bool board_pin_busy(int gpio) {
 #if CONFIG_IDF_TARGET_ESP32C5
     if (s_gauge_i2c && (gpio == CRUMB_SDA || gpio == CRUMB_SCL)) return true;
 #endif
@@ -3892,8 +3979,8 @@ static void board_init(void) {
 #if CONFIG_WARDRIVEESP_BOARD_TDONGLE_C5
     // The screen first, then the LED (which loads the saved brightness and stealth and hands stealth to the screen).
     if (s_board == BOARD_TDONGLE_C5 && s_has_lcd) {
-        // No sdrun_init: offline runs need a GPS fix and this board has no GPS pin, so a card's writer task would only
-        // take memory. The LED task also polls the button.
+        // No sdrun_init: the TF slot isn't used on this board (TDONGLE_C5.md), so a card's writer task would only take
+        // memory. The LED task also polls the button.
         lcd_start(b->name, FW_VERSION, lcd_fill);
         s_led_apa102 = true;
         s_led_alert_only = true;   // the LED stays dark until an alert
@@ -4087,6 +4174,14 @@ static void cmd_info(void) {
     send_line("slot %s  ·  %s  ·  %u channels", run ? run->label : "?",
               s_has_5g ? "2.4 + 5 GHz" : "2.4 GHz", (unsigned)s_supported_n);
     coproc_info();
+#if QWIIC_GPS
+    const char *gps = qwiic_gps_name();
+    uint32_t fix_ms = s_gps_fix_ms, ago = ((uint32_t)(esp_timer_get_time() / 1000) - fix_ms) / 1000;
+    if (!gps[0]) send_line("GPS none on the Qwiic port (GPIO %d/%d)", QWIIC_TX_SDA, QWIIC_RX_SCL);
+    else if (gps_fix_now()) send_line("GPS %s  ·  fix  ·  %d satellites", gps, s_gps_sats);
+    else if (fix_ms) send_line("GPS %s  ·  no fix for %lu s", gps, (unsigned long)ago);
+    else send_line("GPS %s  ·  no satellite fix yet", gps);
+#endif
     send_line("%s", s_boot_line);
     if (s_crash_line[0]) send_line("%s", s_crash_line);
 }
@@ -4454,13 +4549,15 @@ static char s_log_buf[256];
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
-// Called under s_send_lock. Never blocks: a line that doesn't fit the TX buffer is dropped.
+// Called under s_send_lock. Never blocks: a line that doesn't fit the TX buffer is dropped. Except a T-Dongle C5's
+// position, which waits up to 100 ms for the host to take some of the scan's lines.
 static void usb_emit_locked(uint8_t sinks, const char *buf, size_t n) {
     uint8_t s = sinks & s_usb_sessions;
     (void)s; (void)buf; (void)n;
 #if USB_JTAG_LINK
     if ((s & SINK_USB) && s_usj.up) {
-        if (usb_serial_jtag_write_bytes(buf, n, 0) == (int)n) s_usj_fail_ms = 0;
+        TickType_t wait = QWIIC_GPS && xTaskGetCurrentTaskHandle() == s_gps_task ? pdMS_TO_TICKS(100) : 0;
+        if (usb_serial_jtag_write_bytes(buf, n, wait) == (int)n) s_usj_fail_ms = 0;
         else if (!s_usj_fail_ms) s_usj_fail_ms = now_ms() | 1;
     }
 #endif

@@ -48,26 +48,28 @@ config WARDRIVEESP_CYD_INVERT
     depends on WARDRIVEESP_BOARD_CYD
 
 config WARDRIVEESP_GPS_ENABLE
-    bool "GPS receiver (UART NMEA)"
+    bool "GPS receiver (NMEA)"
     default y
     help
         Read NMEA sentences from a UART GPS module and stream fixes to the phone as WD:GPS lines, so the
         wardrive is stamped with the board's position when the phone's own location is stale or denied. A board
         with nothing wired to the UART just never gets a fix and never advertises the capability, so leaving
         this on is safe for boards without GPS.
+        On the T-Dongle C5 the module goes on the Qwiic port (GPIO 11/12), UART or I2C, found by itself: there is
+        nothing else to set, and the console must be on USB (sdkconfig.defaults.tdongle_c5 does that).
 
 config WARDRIVEESP_GPS_UART_NUM
     int "GPS UART controller number"
     default 1
     range 0 2
-    depends on WARDRIVEESP_GPS_ENABLE
+    depends on WARDRIVEESP_GPS_ENABLE && !WARDRIVEESP_BOARD_TDONGLE_C5
     help
         UART peripheral to read the GPS from. Leave UART0 for the console; 1 is a safe default on every target.
 
 config WARDRIVEESP_GPS_RX_GPIO
     int "GPS RX GPIO (board pin, wired to the module's TX)"
     default 4
-    depends on WARDRIVEESP_GPS_ENABLE
+    depends on WARDRIVEESP_GPS_ENABLE && !WARDRIVEESP_BOARD_TDONGLE_C5
     help
         The GPIO that receives NMEA from the GPS module. Pick a free pin for your board — the default (4) is a
         general-purpose pin on esp32c3/c5/c6/s3 and avoids the USB-serial-JTAG pins.
@@ -75,7 +77,7 @@ config WARDRIVEESP_GPS_RX_GPIO
 config WARDRIVEESP_GPS_TX_GPIO
     int "GPS TX GPIO (board pin, wired to the module's RX; -1 to disable)"
     default -1
-    depends on WARDRIVEESP_GPS_ENABLE
+    depends on WARDRIVEESP_GPS_ENABLE && !WARDRIVEESP_BOARD_TDONGLE_C5
     help
         Optional — only needed to send configuration to the module. -1 leaves the board's UART TX unconnected,
         which is right for a receive-only NMEA hookup.
@@ -83,7 +85,7 @@ config WARDRIVEESP_GPS_TX_GPIO
 config WARDRIVEESP_GPS_BAUD
     int "GPS UART baud rate"
     default 9600
-    depends on WARDRIVEESP_GPS_ENABLE
+    depends on WARDRIVEESP_GPS_ENABLE && !WARDRIVEESP_BOARD_TDONGLE_C5
     help
         Most NMEA modules default to 9600.
 

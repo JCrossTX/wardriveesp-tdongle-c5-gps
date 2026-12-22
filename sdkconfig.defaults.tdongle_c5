@@ -2,3 +2,5 @@
 #   idf.py -B build-tdongle -D SDKCONFIG=build-tdongle/sdkconfig \
 #          -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.tdongle_c5" set-target esp32c5 build
 CONFIG_WARDRIVEESP_BOARD_TDONGLE_C5=y
+# The console on USB only: UART0's pins (GPIO 11/12) are the Qwiic port, where the GPS goes (main/qwiic_gps.c).
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y

@@ -30,8 +30,69 @@ and watching memory (see "Memory" below).
   - tap: wake from stealth, else dismiss the alert, else the other page;
   - double tap: `led bright` (alert brightness) steps 10, 25, 50, 100 (saved);
   - hold 1 s: stealth on/off (saved).
-- **TF slot: not used.** Offline runs need a GPS fix, and this board has no GPS pin (below), so `sdrun_init` isn't
-  called. A card's writer task would only take memory. The slot's select (23) is still held idle on the shared bus.
+- **GPS** on the Qwiic port, UART or I2C, found by itself (see "GPS" below). Wardrive Go gets its position over the
+  link the dongle already has, USB or Bluetooth.
+- **TF slot: not used.** `sdrun_init` isn't called: a card's writer task would take memory (see "Memory" below), and
+  until the Qwiic GPS there was no position for an offline run. The slot's select (23) is still held idle on the shared
+  bus.
+
+## GPS
+
+Plug a GPS module into the Qwiic port (the 4-pin JST-SH connector). There is nothing to set: the dongle finds the
+module at boot or whenever it is plugged in, and finds it again after it was unplugged.
+
+| Connector pin | Signal | UART module | Qwiic / STEMMA QT (I2C) module |
+|---|---|---|---|
+| 1 | GND | GND | GND |
+| 2 | 3.3 V | VCC (must take 3.3 V) | 3.3 V |
+| 3 | GPIO 11 | RX (may stay unconnected) | SDA |
+| 4 | GPIO 12 | TX | SCL |
+
+- **UART modules:** any that send NMEA, at 4800, 9600, 19200, 38400, 57600, 115200, 230400 or 460800 baud. If the
+  module's TX ended up on GPIO 11 instead, that works too. The dongle only listens, it never sends to the module.
+- **I2C modules:** u-blox at 0x42 (with NMEA on I2C on, its default), MediaTek at 0x10 (PA1010D, XA1110, L76-L) and the
+  Quectel LC76G at 0x50/0x54/0x58. The board has no I2C pull-ups of its own; Qwiic modules bring theirs.
+- **How it looks for one:** it listens on both wires first (about 5 s), because a UART module drives its wire and an I2C
+  clock must not pull against it. Only when both are silent does it try I2C. On an empty port it looks again every 5 s.
+  A module at 9600 baud is found within a second, an I2C one in 5 to 10 s, one at another baud rate in up to 20 s.
+- **Not for other Qwiic devices:** leave out boards with a memory chip (EEPROM) at I2C address 0x50. An LC76G's first
+  command is a write to that address, and a single-bank memory chip there can't be told apart from an LC76G, so the
+  command would land in its memory.
+
+**What the app gets.** The position goes to Wardrive Go inside the WardriveESP protocol, as a `WD:GPS` line a second
+([PROTOCOL.md](PROTOCOL.md) "GPS"), over Bluetooth or the USB session, whichever is linked. It is never given to Android
+as a location: no mock location provider, no NMEA serial port, nothing another app on the phone can see. When the app
+uses it is the app's choice; the protocol says it does when the phone's own fix is stale or was never granted.
+
+- Every sentence's checksum is checked, and only positions computed from satellites count. Estimated (dead reckoning),
+  hand-entered and simulated ones (GGA quality 6, 7, 8; RMC mode E, M, S, N) are never sent.
+- A position goes out when both of its sentences, RMC and GGA, are in, so its altitude and satellite count belong to
+  it. One that can't go out in time is dropped, never sent late. What an I2C module saved up before it was found is
+  thrown away.
+- `gps=1` in `WD:CAPS` comes with the first fix, as on every board. A host that is already linked by then is sent
+  `WD:CAPS` again right before its first `WD:GPS`, and every host is sent it once more 2 s after it links.
+- On a busy Bluetooth link the position has the same priority as command replies, ahead of the scan's lines.
+
+**Checking it:** `info` (in the app's board terminal, or `python3 tools/wdusb.py PORT cmd info`) has a line for it:
+`GPS u-blox on I2C 0x42  ·  fix  ·  9 satellites`, `GPS UART on GPIO 12, 9600 baud  ·  no satellite fix yet`, or
+`GPS none on the Qwiic port (GPIO 11/12)`. A first fix needs a view of the sky and can take a few minutes.
+
+**The console is on USB only in this build** (`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG`), because UART0's pins are the Qwiic
+port. So the UART link (a WardriveESP session over GPIO 11/12) and the co-processor link (`WDCP`) aren't in it. The chip's
+boot ROM still prints its few lines on GPIO 11 at power-up, before the firmware runs. A build directory from before
+this change keeps its old setting, and the build stops and says so: delete `build-tdongle/sdkconfig` and build again.
+
+**Status:** checked on a PC and in an emulator, not yet with a real module on a real dongle.
+
+- `tools/nmea_test.c`: the sentences, which positions count, and the pacing.
+- `tools/qwiic_gps_test.c`: finding and reading simulated modules of every kind above, at every baud rate, on both
+  wires, asleep, unplugged and swapped, and leaving everything else alone.
+- In Espressif's QEMU (an ESP32-C3 build, as it has no C5; the radios stood in for, a UART module on the emulated UART):
+  the firmware itself, in a USB session and on a Bluetooth link kept full by the Wi-Fi scan's lines. 20 of 20 positions
+  arrived on each, at most 0.35 s after the module said them; on the same full link the 1.7.12 GPS code got 13 of 20
+  through.
+- Not covered by any of these: the real pins and wiring, a real I2C module, the native USB port, the C5's radios, and
+  Wardrive Go itself.
 
 ## How it's wired in
 
@@ -53,8 +114,8 @@ and watching memory (see "Memory" below).
   unaffected.
 - **Picking a board by hand (1.7.10):** in a T-Dongle build there's nothing to pick. `board_init` skips both the
   hand-picked path and the probes, and `picked` stays `BOARD_NONE`.
-- **Diff by file:** `Kconfig.projbuild`, `lcd.c/.h`, `lcd_draw.c`, `wardrive_bridge.c` (about 110 lines),
-  `sdkconfig.defaults.tdongle_c5`, `tools/lcd_preview.c`.
+- **Diff by file:** `Kconfig.projbuild`, `lcd.c/.h`, `lcd_draw.c`, `wardrive_bridge.c`,
+  `sdkconfig.defaults.tdongle_c5`, `tools/lcd_preview.c`, and for the GPS `qwiic_gps.c/.h`, `nmea.c/.h` and their tests.
 
 ## Pins
 
@@ -67,7 +128,7 @@ These are from LilyGO's own `examples/Factory/pin_config.h` in Xinyuan-LilyGO/T-
 | TF CS / MISO | 23 / 7 (shares MOSI and SCK) |
 | APA102 CI / DI | 4 / 5 |
 | BOOT button | 28 |
-| Qwiic UART TX / RX | 11 / 12 |
+| Qwiic port, pin 3 / pin 4 (UART0 TX / RX, I2C SDA / SCL) | 11 / 12 |
 
 Panel settings: ST7735 init with inversion on, MADCTL `0xA0` (landscape, RGB), x offset 1, y offset 26.
 `CONFIG_WARDRIVEESP_TDONGLE_FLIP` uses `0x60` instead.
@@ -83,14 +144,12 @@ Some community firmware puts the LED on 2/7, shared with the SPI bus. That's wro
   linked to a phone. Folding the button into the LED task and dropping SD gave back about 3.5 KB. Since 1.7.12 the
   dongle's 8 MB of PSRAM (upstream's `sdkconfig.defaults.esp32c5`) takes the big buffers: a rev 1.0 dongle in a USB
   session holds about 75 KB of internal RAM free (low point 17 KB, at boot), against 26-29 KB on 1.7.11. No reboots
-  seen so far; still being watched on long drives.
+  seen so far; still being watched on long drives. The GPS task's 6 KB stack and 2 KB UART buffer came in with the
+  Qwiic GPS, and the UART link's 6 KB of buffers went out; not measured on a dongle yet.
 - **USB OTA sometimes aborts near the end.** About one update in five on this build ends `WD:OTA error=aborted` at
   about 99%. A retry goes through, and the running firmware is untouched either way. It might be memory: it happens
   most on the boards with the least free heap.
-- **No GPS.** The only C5 GPS pin, `CONFIG_WARDRIVEESP_GPS_RX_GPIO` 4, is this board's LED clock, so the board is
-  marked busy there and the GPS stays off. The Qwiic port is on UART0 (11/12). Using it would mean moving the console
-  to USB-JTAG only and pointing the GPS at UART1 on 12/11. I didn't want to touch the UART link without knowing your
-  plans for it.
+- **The GPS hasn't met real hardware yet** (see "GPS" above).
 - **The rev 1.0 (eco2) C5s** don't auto-reset into the ROM bootloader from esptool or the web flasher. You need to hold
   BOOT while plugging in, then use `--before no-reset`. On the one I have, a full-chip erase (`--erase-all`) also
   drops the USB connection partway through, so write the merged image without it. USB OTA works on it too, but less

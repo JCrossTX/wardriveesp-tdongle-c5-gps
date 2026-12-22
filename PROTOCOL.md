@@ -304,6 +304,11 @@ left without coordinates. The capability is runtime-detected: a board only adver
 - UART pins and baud are set in `menuconfig` under *WardriveESP* (default UART1, RX GPIO 4, 9600 baud, TX disabled).
 - From 1.6.6, when the configured pin stays silent for the first 2.5 s, an ESP32-C6 also listens (input only) on
   GPIO 2 at 9600 baud and uses it if a module streams NMEA there. A pin the board's own hardware uses is skipped.
+- LilyGO T-Dongle C5 build: the module goes on the Qwiic port (GPIO 11/12), UART or I2C, and is found by itself (see
+  TDONGLE_C5.md "GPS"). There `WD:CAPS` is sent again to every linked host when the first fix arrives, right before the
+  first `WD:GPS`, and once more 2 s after a host links; a position that isn't computed from satellites (GGA quality 6-8,
+  RMC mode E, M, S or N) or whose sentence has a wrong checksum is never sent; and once a second is an average: two
+  lines can be 0.9 s apart.
 
 ## Offline runs (microSD, dev build `-sd`)
 
@@ -603,8 +608,8 @@ ignores everything else (log text, the stock Biscuit firmware's `CMD:` lines, un
 
 ### WardriveESP on the C5
 
-- ESP32-C5 builds only. UART0 is already up on a C5 (console log out on GPIO 11, the UART link in on GPIO 12), so
-  listening costs nothing. WardriveESP **sends nothing WDCP until it has heard a valid hello** (`proto` ≥ 1, a known
+- ESP32-C5 builds only, except the T-Dongle C5's, whose UART0 pins are its Qwiic GPS port. UART0 is already up on a C5
+  (console log out on GPIO 11, the UART link in on GPIO 12), so listening costs nothing. WardriveESP **sends nothing WDCP until it has heard a valid hello** (`proto` ≥ 1, a known
   `board`, a `fw`), so a generic C5 board, or any one of 20 boards on a hub, never sees a WDCP line.
 - On a hello: answers `WDCP ping` and `WDCP batt?`, sets its board from `board` (`board=biscuit_pro board_name=Biscuit_Pro`,
   `biscuit_ultra` / `Biscuit_Ultra`, `biscuit_dual` / `Biscuit_Pro_or_Ultra`), reports `batt=1` when `gauge=1`, and

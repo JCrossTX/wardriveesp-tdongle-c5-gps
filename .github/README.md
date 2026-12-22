@@ -11,6 +11,9 @@ It uses the dongle's screen, RGB LED and button. This is not an official release
   and SD transfers each get their own screen.
 - **LED:** dark until an alert. Then it plays the app's alert pattern in the app's color, the same effects the Biscuit
   Pro's pixel shows.
+- **GPS:** plug a module into the Qwiic port, UART or I2C. The dongle finds it and sends Wardrive Go its position over
+  the USB or Bluetooth link they already have, never through Android's (mock) location. New, and not yet tried with a
+  real module.
 - **Button (BOOT):** tap to switch pages or dismiss an alert, double tap for alert brightness, hold for stealth.
 
 Details, pins, design choices and open issues are in [TDONGLE_C5.md](../TDONGLE_C5.md).
@@ -31,9 +34,9 @@ It runs on six T-Dongle C5s and links and scans with Wardrive Go. Still being ch
 
 - **Memory over long drives.** Since 1.7.12 the dongle's 8 MB of PSRAM takes the big buffers: about 75 KB of
   internal RAM free in a USB session (26-29 KB on 1.7.11). No reboots so far.
-- **The TF card slot** isn't used: offline runs need GPS, which this board can't have.
-
-The dongle has no GPS: GPIO 4 is the LED clock, and the Qwiic port sits on UART0.
+- **The Qwiic GPS** has passed its tests on a PC and in an emulator, but hasn't run on a dongle yet. Wiring, supported
+  modules and how to check it: [TDONGLE_C5.md](../TDONGLE_C5.md) "GPS".
+- **The TF card slot** isn't used.
 
 ## Flash
 
@@ -46,8 +49,10 @@ Grab the images from [Releases](https://github.com/Aediliss/wardriveesp-tdongle-
   On ESP32-C5 rev 1.0 chips, hold BOOT while plugging in, add `--before no-reset`, and leave out `--erase-all`: a
   full-chip erase drops their USB connection.
 
-**Accepting a firmware update in Wardrive Go installs stock WardriveESP.** The board keeps working, but the screen and
-LED go unused.
+**Accepting a firmware update in Wardrive Go installs stock WardriveESP.** The board keeps working, but the screen, the
+LED and the GPS go unused.
+
+The released images linked above are from before the GPS support: build this repository to get it.
 
 ## Build
 
