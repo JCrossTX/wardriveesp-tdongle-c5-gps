@@ -49,6 +49,11 @@ Grab the images from [Releases](https://github.com/Aediliss/wardriveesp-tdongle-
   On ESP32-C5 rev 1.0 chips, hold BOOT while plugging in, add `--before no-reset`, and leave out `--erase-all`: a
   full-chip erase drops their USB connection.
 
+- **With ESPTerminator (in the browser):** it takes the merged image for a plain app and picks address `0x10000`, because it
+  doesn't look for a bootloader at `0x2000`, where the C5's is. The flash "passes" and the dongle stays black. Connect
+  first, click **Advanced Mode**, set **Flash Address** to `0x0 (Merged Binary)`, and only then add the file. Its log must
+  say `Address: 0x0`.
+
 **Accepting a firmware update in Wardrive Go installs stock WardriveESP.** The board keeps working, but the screen, the
 LED and the GPS go unused.
 
