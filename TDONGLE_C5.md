@@ -81,8 +81,23 @@ GND.
 
 **What the app gets.** The position goes to Wardrive Go inside the WardriveESP protocol, as a `WD:GPS` line a second
 ([PROTOCOL.md](PROTOCOL.md) "GPS"), over Bluetooth or the USB session, whichever is linked. It is never given to Android
-as a location: no mock location provider, no NMEA serial port, nothing another app on the phone can see. When the app
-uses it is the app's choice; the protocol says it does when the phone's own fix is stale or was never granted.
+as a location: no mock location provider, no NMEA serial port, nothing another app on the phone can see.
+
+**When the app uses it:** Android's own location comes first. Wardrive Go 3.2.95 takes the dongle's position only when
+Android hasn't given it one for 30 s, or none since the app was started, and goes back to Android's as soon as there is
+one. The firmware can't change that. To make the dongle the only source, turn off Android's Location switch and restart
+the app; leave the app its location permission, as it doesn't start scanning by itself without it. Other apps have no
+location while the switch is off.
+
+**Raspberry Pi with Tesla Android:**
+
+- Do the same there: Android Settings > Location > off, then force-stop Wardrive Go and open it again. Turning off only
+  Tesla Android's own GPS setting isn't enough once it has been used. Its location driver (public source) goes on
+  reporting the last stored car position every second, and Android marks each one as new.
+- Plugged into the Pi, the dongle runs over USB only, position included. Bluetooth is off until it is unplugged, by
+  design ([PROTOCOL.md](PROTOCOL.md) "USB holds the board"). For Bluetooth, power the dongle from something else.
+- Bluetooth needs no pairing, and one made in Android's Bluetooth settings isn't used: the app links by itself.
+- This comes from reading the app's and Tesla Android's code. It hasn't been tried on a Pi yet.
 
 - Every sentence's checksum is checked, and only positions computed from satellites count. Estimated (dead reckoning),
   hand-entered and simulated ones (GGA quality 6, 7, 8; RMC mode E, M, S, N) are never sent.
@@ -93,7 +108,11 @@ uses it is the app's choice; the protocol says it does when the phone's own fix 
   `WD:CAPS` again right before its first `WD:GPS`, and every host is sent it once more 2 s after it links.
 - On a busy Bluetooth link the position has the same priority as command replies, ahead of the scan's lines.
 
-**Checking it:** `info` (in the app's board terminal, or `python3 tools/wdusb.py PORT cmd info`) has a line for it:
+**Checking it in the app:** the dongle's own screen doesn't show the GPS. With Android's Location off and the app freshly
+opened, its WardriveESP boards screen says "Waiting for a GPS fix…" until the first position from the dongle is in.
+
+**Checking it with a command:** the reply to `info`, typed in the app's WardriveESP terminal or sent from a computer with
+`python3 tools/wdusb.py PORT cmd info`, has a line for it:
 `GPS u-blox on I2C 0x42  ·  fix  ·  9 satellites`, `GPS UART on GPIO 12, 9600 baud  ·  no satellite fix yet`, or
 `GPS none on the Qwiic port (GPIO 11/12)`. A first fix needs a view of the sky and can take a few minutes.
 
