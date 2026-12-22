@@ -102,7 +102,8 @@ port. So the UART link (a WardriveESP session over GPIO 11/12) and the co-proces
 boot ROM still prints its few lines on GPIO 11 at power-up, before the firmware runs. A build directory from before
 this change keeps its old setting, and the build stops and says so: delete `build-tdongle/sdkconfig` and build again.
 
-**Status:** checked on a PC and in an emulator, not yet with a real module on a real dongle.
+**Status:** this build boots and shows its dashboard on a real T-Dongle C5 V1.1. The GPS itself is checked on a PC and in
+an emulator, not yet with a real module on a real dongle.
 
 - `tools/nmea_test.c`: the sentences, which positions count, and the pacing.
 - `tools/qwiic_gps_test.c`: finding and reading simulated modules of every kind above, at every baud rate, on both
