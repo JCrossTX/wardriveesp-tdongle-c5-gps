@@ -51,8 +51,9 @@ Grab the images from [Releases](https://github.com/Aediliss/wardriveesp-tdongle-
 
 - **With ESPTerminator (in the browser):** it takes the merged image for a plain app and picks address `0x10000`, because it
   doesn't look for a bootloader at `0x2000`, where the C5's is. The flash "passes" and the dongle stays black. Connect
-  first, click **Advanced Mode**, set **Flash Address** to `0x0 (Merged Binary)`, and only then add the file. Its log must
-  say `Address: 0x0`.
+  first, click **Advanced Mode**, set **Flash Address** to `0x0 (Merged Binary)`, and only then add the file. It also turns
+  a full-chip erase on when a C5 connects: switch that off (see rev 1.0 above; this image doesn't need it), and answer
+  Cancel if it still asks to erase everything. Its log must say `Address: 0x0` and `Effective full-chip erase: false`.
 
 **Accepting a firmware update in Wardrive Go installs stock WardriveESP.** The board keeps working, but the screen, the
 LED and the GPS go unused.
