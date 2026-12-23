@@ -93,22 +93,6 @@ without it. Other apps have no location while the switch is off.
 switch is off, so a dongle it has never linked to over Bluetooth on that device isn't found. A USB link doesn't count.
 After one Bluetooth link the app remembers the dongle and links to it directly, with the switch on or off.
 
-**Raspberry Pi with Tesla Android:**
-
-1. Power the dongle from something other than the Pi. Plugged into the Pi it runs over USB only, position included, and
-   its Bluetooth is off until it is unplugged ([PROTOCOL.md](PROTOCOL.md) "USB holds the board"). Close Wardrive Go on
-   any phone that links to it: the dongle takes one device at a time.
-2. On the Pi: Location on, and both Location and Nearby devices allowed for Wardrive Go. Open the app and let it link.
-   It needs no pairing in Android's Bluetooth settings, and one made there does no harm.
-3. Which position the app then uses depends on Tesla Android. Its location driver (public source) reports the last
-   stored car position every second, also after its own GPS setting is turned off, and Android marks each one as new.
-   With that, the app uses the car's position and the dongle's only waits behind it. If Tesla Android's GPS was never
-   used, nothing is stored, and the app uses the dongle's with Location left on.
-4. To run on the dongle's GPS where a car position is stored: after the first Bluetooth link, turn Location off, then
-   force-stop Wardrive Go and open it again. Turn it back on to go back to the car's position.
-
-This comes from reading the app's, Android's and Tesla Android's code. It hasn't been tried on a Pi yet.
-
 - Every sentence's checksum is checked, and only positions computed from satellites count. Estimated (dead reckoning),
   hand-entered and simulated ones (GGA quality 6, 7, 8; RMC mode E, M, S, N) are never sent.
 - A position goes out when both of its sentences, RMC and GGA, are in, so its altitude and satellite count belong to
